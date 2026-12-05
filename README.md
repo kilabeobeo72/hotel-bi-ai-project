@@ -3,7 +3,7 @@
 
 ---
 
-### 👥 Thành viên thực hiện (Nhóm 4 người)
+### Thành viên thực hiện (Nhóm 4 người)
 1. **Đào Trung Kiên** *(Nhóm trưởng)* – 23120055
 2. **Huỳnh Võ Đại Dương** – 23120033
 3. **Phạm Ngọc Thanh** – 23120087
@@ -11,7 +11,7 @@
 
 ---
 
-### 📊 Nguồn Dữ Liệu (Kaggle Dataset)
+### Nguồn Dữ Liệu (Kaggle Dataset)
 - **Tên Dataset:** [Hotel Booking Demand](https://www.kaggle.com/datasets/jessemostipak/hotel-booking-demand)
 - **Quy mô:** 119.390 dòng × 32 cột thuộc tính (Giai đoạn 2015 – 2017 cho 2 chuỗi *Resort Hotel* và *City Hotel*).
 - **Cách chuẩn bị dữ liệu:**
