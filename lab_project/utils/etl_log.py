@@ -71,22 +71,36 @@ def write_log(
 
 
 def loaded_batches() -> Set[str]:
-    """Các batch đã nạp xong (log gần nhất của batch đó là SUCCESS / WARNING / RETRY_SUCCESS)."""
+    """
+    Các batch đã hoàn tất end-to-end (Last Successful checkpoint - LS):
+    Một batch chỉ được tính là đã nạp xong khi CẢ ingestion vào stage (`hotel_ingestion_pipeline`)
+    VÀ bước build kho dữ liệu (`hotel_dbt_build`) gần nhất đều thành công.
+    Nếu bị lỗi giữa chừng ở block dbt, batch không bị đánh dấu hoàn tất và sẽ được chạy lại.
+    """
     sql = f"""
-        SELECT batch_file
-        FROM (
+        WITH latest_ing AS (
             SELECT DISTINCT ON (batch_file) batch_file, status
             FROM {LOG_TABLE}
             WHERE pipeline_name = 'hotel_ingestion_pipeline'
             ORDER BY batch_file, run_id DESC
-        ) last_run
-        WHERE status IN %s;
+        ),
+        latest_dbt AS (
+            SELECT DISTINCT ON (batch_file) batch_file, status
+            FROM {LOG_TABLE}
+            WHERE pipeline_name = 'hotel_dbt_build'
+            ORDER BY batch_file, run_id DESC
+        )
+        SELECT i.batch_file
+        FROM latest_ing i
+        INNER JOIN latest_dbt d ON i.batch_file = d.batch_file
+        WHERE i.status IN %s
+          AND d.status IN %s;
     """
     try:
         conn = get_connection()
         try:
             with conn.cursor() as cur:
-                cur.execute(sql, (SUCCESS_STATUSES,))
+                cur.execute(sql, (SUCCESS_STATUSES, SUCCESS_STATUSES))
                 return {r[0] for r in cur.fetchall()}
         finally:
             conn.close()

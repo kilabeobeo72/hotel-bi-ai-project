@@ -42,8 +42,10 @@ hotel-bi-ai-project/
 │   └── README.md                        # Bảng số liệu chuẩn đối soát trên tầng dds
 ├── ai_assistant/
 │   ├── db_context.py                    # Truy xuất Grounded Context từ dds & control + Read-only SQL Guardrail
-│   ├── prompts.py                       # Tích hợp Google Gemini API (Summary, Diagnostic Explainer, NL2SQL, ETL Inspector)
-│   ├── app.py                           # Giao diện Web App Streamlit 3 Tab (AI Copilot)
+│   ├── prompts.py                       # Tích hợp Google Gemini API (Summary, Diagnostic, Chat/NL2SQL, Scope Guardrail)
+│   ├── app.py                           # Giao diện Web App Streamlit 4 Tab (Dashboard, AI Chat Box, ETL Monitor, Validation)
+│   ├── validate_ai.py                   # Bộ kiểm chứng tự động AI vs Data Warehouse SQL
+│   ├── AI_INTEGRATION_GUIDE.md          # Tài liệu hướng dẫn tích hợp AI (Rules, Scope, Params, Limitations)
 │   └── requirements.txt                 # Thư viện Python cho ứng dụng AI Assistant
 └── lab_project/                         # Project Mage.ai
     ├── io_config.yaml                   # Cấu hình kết nối PostgreSQL

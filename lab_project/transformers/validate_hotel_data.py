@@ -27,6 +27,29 @@ METADATA_COLUMNS = ['batch_file', 'ingested_at', 'record_hash', 'booking_uid']
 ORCHESTRATION_COLUMNS = ['load_mode_meta', 'run_started_meta']
 
 
+def _append_dq_metadata(batch_file: str, rules: list) -> None:
+    """Lưu bảng Metadata Data Quality Rules (rule_id, rule_name, status, rows_checked, rows_failed, impact)."""
+    os.makedirs(REJECT_DIR, exist_ok=True)
+    meta_path = os.path.join(REJECT_DIR, 'dq_metadata_rules.csv')
+    ts = utcnow().strftime('%Y-%m-%d %H:%M:%S')
+    rows = [
+        {
+            'checked_at': ts,
+            'batch_file': batch_file,
+            'rule_id': r[0],
+            'rule_name': r[1],
+            'status': r[2],
+            'rows_checked': r[3],
+            'rows_failed': r[4],
+            'impact': r[5],
+        }
+        for r in rules
+    ]
+    new_df = pd.DataFrame(rows)
+    header = not os.path.exists(meta_path)
+    new_df.to_csv(meta_path, mode='a', header=header, index=False)
+
+
 def _log_failed(df: pd.DataFrame, batch_file: str, message: str) -> None:
     """Lỗi cấu trúc / không còn dòng hợp lệ xảy ra TRƯỚC block exporter => tự ghi FAILED vào control.etl_batch_log."""
     load_mode = str(df['load_mode_meta'].iloc[0]) if 'load_mode_meta' in df.columns and len(df) else 'INCREMENTAL'
@@ -70,6 +93,12 @@ def validate_hotel_data(data: pd.DataFrame, *args, **kwargs):
             f'[validate_hotel_data] {batch_file}: thiếu cột bắt buộc {missing}. '
             f'File có {n_data_cols} cột dữ liệu, yêu cầu {len(REQUIRED_COLUMNS)} cột.'
         )
+        _append_dq_metadata(
+            batch_file,
+            [
+                ('R01_schema_columns', 'Kiểm tra đủ 32 cột nguồn + 4 cột metadata', 'FAILED', rows_extracted, rows_extracted, f'Thiếu cột: {missing}'),
+            ],
+        )
         _log_failed(df, batch_file, message)
         raise ValueError(message)
 
@@ -78,17 +107,26 @@ def validate_hotel_data(data: pd.DataFrame, *args, **kwargs):
     adr = pd.to_numeric(df['adr'], errors='coerce')
     is_canceled = pd.to_numeric(df['is_canceled'], errors='coerce')
 
-    # 3. Gom lý do vi phạm theo từng dòng
+    # 3. Gom lý do vi phạm theo từng dòng & thống kê Metadata Rules
     reasons = pd.Series('', index=df.index)
+    rule_records = [
+        ('R01_schema_columns', 'Kiểm tra đủ 32 cột nguồn + 4 cột metadata', 'PASS', rows_extracted, 0, 'Đủ cấu trúc cột bắt buộc'),
+    ]
 
-    def flag(mask, text):
+    def flag(mask, rule_id: str, rule_name: str, text: str):
         nonlocal reasons
+        failed_cnt = int(mask.sum())
+        status = 'WARNING' if failed_cnt > 0 else 'PASS'
+        impact = f'Loại {failed_cnt} dòng sang rejected.csv' if failed_cnt > 0 else 'Không có dòng vi phạm'
+        rule_records.append((rule_id, rule_name, status, rows_extracted, failed_cnt, impact))
         reasons = reasons.where(~mask, reasons + text + '; ')
 
-    flag(lead_time.isna() | (lead_time < 0), 'lead_time không hợp lệ')
-    flag(adr.isna() | (adr < 0), 'adr không hợp lệ (NaN hoặc < 0)')
-    flag(~is_canceled.isin([0, 1]), 'is_canceled ngoài {0,1}')
-    flag(df['record_hash'].isna() | (df['record_hash'].astype(str) == ''), 'thiếu record_hash')
+    flag(lead_time.isna() | (lead_time < 0), 'R02_lead_time_non_negative', 'lead_time là số >= 0', 'lead_time không hợp lệ')
+    flag(adr.isna() | (adr < 0), 'R03_adr_non_negative', 'adr là số >= 0', 'adr không hợp lệ (NaN hoặc < 0)')
+    flag(~is_canceled.isin([0, 1]), 'R04_is_canceled_binary', 'is_canceled thuộc {0, 1}', 'is_canceled ngoài {0,1}')
+    flag(df['record_hash'].isna() | (df['record_hash'].astype(str) == ''), 'R05_record_hash_not_null', 'record_hash không rỗng', 'thiếu record_hash')
+
+    _append_dq_metadata(batch_file, rule_records)
 
     bad_mask = reasons != ''
     rejected = df[bad_mask].copy()

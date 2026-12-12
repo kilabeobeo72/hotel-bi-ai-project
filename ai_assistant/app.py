@@ -17,11 +17,12 @@ from ai_assistant.db_context import (
 )
 from ai_assistant.prompts import (
     DEFAULT_GEMINI_MODEL,
-    answer_natural_language_query,
+    chat_with_hotel_copilot,
     explain_anomaly_and_trends,
     generate_executive_summary,
     inspect_etl_health,
 )
+from ai_assistant.validate_ai import run_validation_suite
 
 st.set_page_config(
     page_title="Hotel BI & AI Analytics",
@@ -48,39 +49,63 @@ st.markdown(
         }
         .main-header {
             background-color: #ffffff;
-            padding: 20px 24px;
-            border-radius: 6px;
+            padding: 18px 24px;
+            border-radius: 8px;
             border: 1px solid #e2e8f0;
-            margin-bottom: 16px;
+            border-left: 5px solid #1e3a8a;
+            margin-bottom: 14px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 16px;
         }
         .main-header h1 {
-            font-size: 24px;
-            font-weight: 600;
+            font-size: 22px;
+            font-weight: 700;
             color: #0f172a;
             margin: 0 0 4px 0;
             padding: 0;
         }
         .main-header p {
-            font-size: 13.5px;
+            font-size: 13px;
             color: #475569;
             margin: 0;
+        }
+        .status-badge {
+            display: inline-block;
+            padding: 5px 12px;
+            border-radius: 999px;
+            font-size: 12px;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+        .status-ok {
+            background-color: #dcfce7;
+            color: #166534;
+            border: 1px solid #bbf7d0;
+        }
+        .status-err {
+            background-color: #fee2e2;
+            color: #991b1b;
+            border: 1px solid #fecaca;
         }
         div[data-testid="stMetric"] {
             background-color: #ffffff;
             border: 1px solid #e2e8f0;
+            border-top: 3px solid #1e3a8a;
             border-radius: 6px;
-            padding: 14px 16px;
+            padding: 12px 14px;
             box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
         }
         div[data-testid="stMetricLabel"] {
-            font-size: 12.5px !important;
+            font-size: 11.5px !important;
             font-weight: 600 !important;
             color: #64748b !important;
             text-transform: uppercase;
-            letter-spacing: 0.02em;
+            letter-spacing: 0.03em;
         }
         div[data-testid="stMetricValue"] {
-            font-size: 24px !important;
+            font-size: 22px !important;
             font-weight: 700 !important;
             color: #0f172a !important;
         }
@@ -88,20 +113,22 @@ st.markdown(
             font-size: 14px !important;
             font-weight: 600 !important;
             color: #475569 !important;
-            padding: 10px 20px !important;
+            padding: 10px 18px !important;
         }
         button[data-baseweb="tab"][aria-selected="true"] {
             color: #1e3a8a !important;
             border-bottom-color: #1e3a8a !important;
         }
-        .stButton > button[kind="primary"] {
+        .stButton > button[kind="primary"],
+        .stFormSubmitButton > button[kind="primary"] {
             background-color: #1e3a8a;
             color: #ffffff;
             border: 1px solid #1e3a8a;
             border-radius: 5px;
             font-weight: 600;
         }
-        .stButton > button[kind="primary"]:hover {
+        .stButton > button[kind="primary"]:hover,
+        .stFormSubmitButton > button[kind="primary"]:hover {
             background-color: #172554;
             border-color: #172554;
             color: #ffffff;
@@ -112,22 +139,23 @@ st.markdown(
             border: 1px solid #cbd5e1;
             border-radius: 5px;
             font-weight: 500;
+            text-align: left;
         }
         .stButton > button[kind="secondary"]:hover {
             border-color: #1e3a8a;
             color: #1e3a8a;
+            background-color: #f1f5f9;
+        }
+        .scope-box {
+            background-color: #f1f5f9;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            padding: 12px 14px;
+            font-size: 12.5px;
+            color: #334155;
+            line-height: 1.5;
         }
     </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-st.markdown(
-    """
-    <div class="main-header">
-        <h1>Hotel Booking BI & AI-Assisted Analytics</h1>
-        <p>Hệ thống phân tích dữ liệu đa chiều và giải thích kết quả bằng Generative AI kết nối trực tiếp PostgreSQL Data Warehouse (dds & control)</p>
-    </div>
     """,
     unsafe_allow_html=True,
 )
@@ -137,9 +165,9 @@ with st.sidebar:
     api_key_input = st.text_input(
         "Google Gemini API Key",
         type="password",
-        placeholder="Nhập API Key (hoặc dùng từ file .env)",
+        placeholder="Nhập API Key (hoặc dùng từ .env)",
     )
-    st.caption(f"Model: {DEFAULT_GEMINI_MODEL}")
+    st.caption(f"Model mặc định: {DEFAULT_GEMINI_MODEL}")
     st.divider()
 
     st.subheader("Bộ lọc dữ liệu (dds)")
@@ -173,6 +201,12 @@ with st.sidebar:
     segment_filter = None if selected_segment_label == "Tất cả" else selected_segment_label
     effective_api_key = api_key_input.strip() if api_key_input.strip() else None
 
+    st.divider()
+    st.caption(
+        f"Phạm vi lọc: Năm = {selected_year_label} | "
+        f"Khách sạn = {selected_hotel_label} | Phân khúc = {selected_segment_label}"
+    )
+
 try:
     kpis = fetch_kpi_overview(
         year=year_filter,
@@ -183,7 +217,29 @@ try:
 except Exception as db_err:
     db_connected = False
     kpis = {}
-    st.error(f"Không thể kết nối PostgreSQL Data Warehouse: {db_err}")
+    db_error_msg = str(db_err)
+
+badge_html = (
+    '<span class="status-badge status-ok">PostgreSQL Connected (dds & control)</span>'
+    if db_connected
+    else '<span class="status-badge status-err">PostgreSQL Disconnected</span>'
+)
+
+st.markdown(
+    f"""
+    <div class="main-header">
+        <div>
+            <h1>Hotel Booking BI &amp; AI-Assisted Analytics</h1>
+            <p>Hệ thống Business Intelligence tích hợp Generative AI (Retrieval-Grounded Analytics trên PostgreSQL Data Warehouse)</p>
+        </div>
+        <div>{badge_html}</div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+if not db_connected:
+    st.error(f"Không thể kết nối PostgreSQL Data Warehouse: {db_error_msg}")
 
 if db_connected and kpis:
     c1, c2, c3, c4, c5, c6 = st.columns(6)
@@ -191,15 +247,16 @@ if db_connected and kpis:
     c2.metric("Cancellation Rate", f"{kpis.get('cancellation_rate_pct', 0)}%")
     c3.metric("Actual Revenue", f"${float(kpis.get('actual_revenue', 0)):,.0f}")
     c4.metric("Revenue Loss", f"${float(kpis.get('revenue_loss', 0)):,.0f}")
-    c5.metric("ADR", f"${kpis.get('avg_adr', 0)}")
+    c5.metric("ADR (Avg Daily Rate)", f"${kpis.get('avg_adr', 0)}")
     c6.metric("Avg Lead Time", f"{kpis.get('avg_lead_time_days', 0)} ngày")
 
 st.write("")
 
-tab1, tab2, tab3 = st.tabs([
-    "Tóm tắt điều hành & Chẩn đoán biến động",
-    "Truy vấn dữ liệu bằng ngôn ngữ tự nhiên (NL2SQL)",
-    "Giám sát & Chẩn đoán nhật ký ETL",
+tab1, tab2, tab3, tab4 = st.tabs([
+    "Tổng quan & Chẩn đoán AI",
+    "AI Chat Box (Hỏi đáp & NL2SQL)",
+    "Giám sát & Chẩn đoán ETL",
+    "Kiểm chứng AI & Hướng dẫn",
 ])
 
 with tab1:
@@ -222,7 +279,7 @@ with tab1:
         df_lead = pd.DataFrame(diag["by_lead_time_group"])
         df_deposit = pd.DataFrame(diag["by_deposit_type"])
 
-        st.markdown("#### Trực quan hóa dữ liệu tổng quan & chẩn đoán hủy phòng (Data Warehouse dds)")
+        st.markdown("#### Trực quan hóa dữ liệu tổng quan & chẩn đoán hủy phòng (dds)")
 
         row1_col1, row1_col2 = st.columns(2, gap="medium")
 
@@ -272,7 +329,7 @@ with tab1:
                             tooltip=["month_name", alt.Tooltip("cancellation_rate_pct:Q", title="Tỷ lệ hủy (%)")],
                         )
                     )
-                    chart_monthly = alt.layer(bars, line).resolve_scale(y="independent").properties(height=280)
+                    chart_monthly = alt.layer(bars, line).resolve_scale(y="independent").properties(height=270)
                     st.altair_chart(chart_monthly, use_container_width=True)
 
         with row1_col2:
@@ -316,7 +373,7 @@ with tab1:
                             ),
                             tooltip=["market_segment", "Loại doanh thu", alt.Tooltip("amount:Q", format=",.0f")],
                         )
-                        .properties(height=280)
+                        .properties(height=270)
                     )
                     st.altair_chart(chart_seg, use_container_width=True)
 
@@ -351,12 +408,12 @@ with tab1:
                             y=alt.Y("cancellation_rate_pct:Q", title="Tỷ lệ hủy (%)"),
                         )
                     )
-                    chart_lead = alt.layer(lead_bars, lead_line).resolve_scale(y="independent").properties(height=260)
+                    chart_lead = alt.layer(lead_bars, lead_line).resolve_scale(y="independent").properties(height=250)
                     st.altair_chart(chart_lead, use_container_width=True)
 
         with row2_col2:
             with st.container(border=True):
-                st.markdown("**4. Tỷ lệ hủy phòng (%) và Số lượng đơn theo Chính sách đặt cọc**")
+                st.markdown("**4. Tỷ lệ hủy phòng (%) theo Chính sách đặt cọc (deposit_type)**")
                 if not df_deposit.empty:
                     df_deposit["cancellation_rate_pct"] = pd.to_numeric(df_deposit["cancellation_rate_pct"])
                     df_deposit["total_bookings"] = pd.to_numeric(df_deposit["total_bookings"])
@@ -374,7 +431,7 @@ with tab1:
                                 alt.Tooltip("cancellation_rate_pct:Q", title="Tỷ lệ hủy (%)"),
                             ],
                         )
-                        .properties(height=260)
+                        .properties(height=250)
                     )
                     st.altair_chart(chart_dep, use_container_width=True)
 
@@ -466,77 +523,149 @@ with tab1:
                 )
 
 with tab2:
-    st.markdown("#### Truy vấn kho dữ liệu bằng ngôn ngữ tự nhiên (Text-to-SQL)")
-    st.caption(
-        "Nhập câu hỏi bằng tiếng Việt. Hệ thống tự động sinh câu lệnh PostgreSQL SELECT chỉ đọc "
-        "trên schema dds / control, thực thi lấy bảng số liệu thực tế và giải thích kết quả."
-    )
+    if "chat_messages" not in st.session_state:
+        st.session_state["chat_messages"] = [
+            {
+                "role": "assistant",
+                "content": (
+                    "Xin chào, tôi là **AI BI Copilot** kết nối trực tiếp với Kho dữ liệu Khách sạn (`dds` & `control`). "
+                    "Bạn có thể hỏi bất kỳ câu hỏi nào về doanh thu, tỷ lệ hủy phòng, kênh bán, chính sách đặt cọc hoặc trạng thái ETL."
+                ),
+                "sql": "",
+                "dataframe": None,
+                "meta": "Hệ thống sẵn sàng (Grounded Mode)",
+            }
+        ]
 
-    sample_questions = [
-        "Top 5 quốc gia có doanh thu thực tế (actual_revenue) cao nhất ở Resort Hotel năm 2017?",
-        "So sánh tổng số đơn, tỷ lệ hủy phòng và doanh thu thất thoát giữa các nhóm lead_time_group?",
-        "Phân khúc thị trường (market_segment) nào có tỷ lệ hủy phòng cao nhất và làm mất bao nhiêu doanh thu?",
-        "So sánh doanh thu thực tế, ADR và tỷ lệ hủy phòng giữa City Hotel và Resort Hotel qua từng năm 2015, 2016, 2017?",
-    ]
+    chat_left, chat_right = st.columns([1, 2.4], gap="large")
 
-    st.markdown("**Câu hỏi mẫu tham khảo:**")
-    q_cols = st.columns(2)
-    for idx, sq in enumerate(sample_questions):
-        if q_cols[idx % 2].button(sq, key=f"sample_q_{idx}", use_container_width=True):
-            st.session_state["nl2sql_input"] = sq
+    with chat_left:
+        st.markdown("#### Gợi ý câu hỏi nhanh")
+        st.caption("Bấm để gửi trực tiếp vào khung chat AI:")
 
-    user_nl_question = st.text_input(
-        "Nội dung câu hỏi truy vấn",
-        value=st.session_state.get("nl2sql_input", sample_questions[0]),
-    )
+        quick_prompts = [
+            "Top 5 quốc gia có doanh thu thực tế cao nhất ở Resort Hotel năm 2017?",
+            "So sánh tỷ lệ hủy phòng và doanh thu mất giữa các nhóm lead_time_group?",
+            "Phân khúc thị trường (market_segment) nào có tỷ lệ hủy phòng cao nhất?",
+            "So sánh doanh thu, ADR và tỷ lệ hủy giữa City Hotel và Resort Hotel qua từng năm?",
+            "Thống kê 10 lần chạy ETL gần nhất từ bảng control.etl_batch_log?",
+            "Dự báo thời tiết và giá cổ phiếu ngày mai tại Hà Nội?",
+        ]
 
-    if st.button("Thực thi truy vấn & Giải thích kết quả", type="primary"):
-        if not user_nl_question.strip():
-            st.warning("Vui lòng nhập câu hỏi cần truy vấn.")
-        else:
-            with st.spinner("Đang sinh câu lệnh SQL, truy vấn PostgreSQL và diễn giải kết quả..."):
-                try:
-                    nl_result = answer_natural_language_query(
-                        question=user_nl_question.strip(),
-                        api_key=effective_api_key,
-                    )
-                    st.session_state["nl2sql_result"] = nl_result
-                except Exception as exc:
-                    st.error(f"Không thể thực hiện truy vấn: {exc}")
+        selected_quick_prompt = None
+        for idx, qp in enumerate(quick_prompts):
+            if st.button(qp, key=f"quick_chat_{idx}", use_container_width=True):
+                selected_quick_prompt = qp
 
-    if "nl2sql_result" in st.session_state:
-        res = st.session_state["nl2sql_result"]
-        df_res: pd.DataFrame = res["dataframe"]
+        st.write("")
+        st.markdown(
+            """
+            <div class="scope-box">
+                <strong>Phạm vi &amp; Bảo mật (Guardrails)</strong><br/>
+                • Chỉ trả lời trên dữ liệu <code>dds</code> &amp; <code>control</code>.<br/>
+                • Từ chối câu hỏi ngoài phạm vi.<br/>
+                • Chỉ cho phép SQL <code>SELECT</code> / <code>WITH</code>.<br/>
+                • Luôn đính kèm câu SQL &amp; bảng số liệu kiểm chứng.
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.write("")
+        if st.button("Xóa lịch sử trò chuyện", use_container_width=True):
+            st.session_state["chat_messages"] = [st.session_state["chat_messages"][0]]
+            st.rerun()
 
-        col_sql, col_df = st.columns([1, 1], gap="large")
-        with col_sql:
-            st.markdown("**1. Câu lệnh SQL đã thực thi (Read-only)**")
-            st.code(res["sql"], language="sql")
-        with col_df:
-            st.markdown("**2. Bảng dữ liệu kết quả từ PostgreSQL Data Warehouse**")
-            st.dataframe(df_res, use_container_width=True, hide_index=True)
+    with chat_right:
+        st.markdown("#### Khung trò chuyện AI Copilot (Chat Box & NL2SQL)")
 
-        if not df_res.empty and len(df_res.columns) >= 2:
-            cat_cols = [c for c in df_res.columns if df_res[c].dtype == "object" or "year" in c.lower()]
-            num_cols = [c for c in df_res.columns if pd.api.types.is_numeric_dtype(df_res[c]) and c not in cat_cols]
-            if cat_cols and num_cols:
-                with st.container(border=True):
-                    st.markdown(f"**Biểu đồ trực quan từ kết quả truy vấn ({num_cols[0]} theo {cat_cols[0]})**")
-                    auto_chart = (
-                        alt.Chart(df_res)
-                        .mark_bar(color="#1e3a8a")
-                        .encode(
-                            x=alt.X(f"{cat_cols[0]}:N", sort=None, title=cat_cols[0]),
-                            y=alt.Y(f"{num_cols[0]}:Q", title=num_cols[0]),
-                            tooltip=list(df_res.columns),
+        chat_container = st.container(height=470, border=True)
+        with chat_container:
+            for msg_idx, msg in enumerate(st.session_state["chat_messages"]):
+                with st.chat_message(msg["role"]):
+                    st.markdown(msg["content"])
+                    if msg.get("meta"):
+                        st.caption(msg["meta"])
+                    if msg.get("sql") and msg.get("dataframe") is not None:
+                        df_msg: pd.DataFrame = msg["dataframe"]
+                        with st.expander("Kiểm chứng SQL & Bảng dữ liệu thực từ PostgreSQL", expanded=False):
+                            st.code(msg["sql"], language="sql")
+                            st.dataframe(df_msg, use_container_width=True, hide_index=True)
+                            if not df_msg.empty and len(df_msg.columns) >= 2:
+                                cat_cols = [c for c in df_msg.columns if df_msg[c].dtype == "object" or "year" in c.lower()]
+                                num_cols = [
+                                    c for c in df_msg.columns
+                                    if pd.api.types.is_numeric_dtype(df_msg[c]) and c not in cat_cols
+                                ]
+                                if cat_cols and num_cols:
+                                    auto_chart = (
+                                        alt.Chart(df_msg)
+                                        .mark_bar(color="#1e3a8a")
+                                        .encode(
+                                            x=alt.X(f"{cat_cols[0]}:N", sort=None, title=cat_cols[0]),
+                                            y=alt.Y(f"{num_cols[0]}:Q", title=num_cols[0]),
+                                            tooltip=list(df_msg.columns),
+                                        )
+                                        .properties(height=210)
+                                    )
+                                    st.altair_chart(auto_chart, use_container_width=True, key=f"chat_chart_{msg_idx}")
+
+        with st.form("ai_chat_form", clear_on_submit=True):
+            inp_col, btn_col = st.columns([5, 1])
+            with inp_col:
+                typed_msg = st.text_input(
+                    "Nhập câu hỏi",
+                    placeholder="Nhập câu hỏi tiếng Việt về doanh thu, hủy phòng, hoặc nhật ký ETL...",
+                    label_visibility="collapsed",
+                )
+            with btn_col:
+                submitted = st.form_submit_button("Gửi", type="primary", use_container_width=True)
+
+        pending_question = selected_quick_prompt or (typed_msg.strip() if submitted and typed_msg.strip() else None)
+        if pending_question:
+            st.session_state["chat_messages"].append({
+                "role": "user",
+                "content": pending_question,
+            })
+            if not db_connected:
+                st.session_state["chat_messages"].append({
+                    "role": "assistant",
+                    "content": "Chưa kết nối được PostgreSQL Data Warehouse. Vui lòng chạy `docker compose up -d`.",
+                    "sql": "",
+                    "dataframe": None,
+                    "meta": "Lỗi kết nối DB",
+                })
+            else:
+                with st.spinner("AI Copilot đang truy vấn Data Warehouse và tổng hợp câu trả lời..."):
+                    try:
+                        res = chat_with_hotel_copilot(
+                            user_message=pending_question,
+                            chat_history=st.session_state["chat_messages"][:-1],
+                            year=year_filter,
+                            hotel_name=hotel_filter,
+                            market_segment=segment_filter,
+                            api_key=effective_api_key,
                         )
-                        .properties(height=260)
-                    )
-                    st.altair_chart(auto_chart, use_container_width=True)
-
-        st.markdown("**3. Giải thích & Nhận định từ AI**")
-        with st.container(border=True):
-            st.markdown(res["explanation"])
+                        source_label = {
+                            "gemini": f"Nguồn: Gemini API ({res['model']})",
+                            "sql_fallback": f"Nguồn: SQL Grounded Engine ({res['model']})",
+                            "out_of_scope": "Nguồn: Scope Guardrail (Từ chối ngoài phạm vi)",
+                        }.get(res["source"], res["model"])
+                        st.session_state["chat_messages"].append({
+                            "role": "assistant",
+                            "content": res["reply"],
+                            "sql": res.get("sql", ""),
+                            "dataframe": res.get("dataframe"),
+                            "meta": source_label,
+                        })
+                    except Exception as exc:
+                        st.session_state["chat_messages"].append({
+                            "role": "assistant",
+                            "content": f"Không thể xử lý câu hỏi: {exc}",
+                            "sql": "",
+                            "dataframe": None,
+                            "meta": "Lỗi xử lý",
+                        })
+            st.rerun()
 
 with tab3:
     st.markdown("#### Giám sát & Chẩn đoán nhật ký thực thi ETL (control.etl_batch_log)")
@@ -602,7 +731,7 @@ with tab3:
                         )
                     )
                     st.altair_chart(
-                        alt.layer(etl_bars, etl_line).resolve_scale(y="independent").properties(height=260),
+                        alt.layer(etl_bars, etl_line).resolve_scale(y="independent").properties(height=250),
                         use_container_width=True,
                     )
 
@@ -625,7 +754,7 @@ with tab3:
                             ),
                             tooltip=["status", "runs"],
                         )
-                        .properties(height=260)
+                        .properties(height=250)
                     )
                     st.altair_chart(status_chart, use_container_width=True)
 
@@ -645,3 +774,46 @@ with tab3:
         if "ai_etl_report" in st.session_state:
             with st.container(border=True):
                 st.markdown(st.session_state["ai_etl_report"])
+
+with tab4:
+    st.markdown("#### Kiểm chứng Độ chính xác AI (Validation) & Tài liệu Tích hợp")
+    col_val, col_doc = st.columns([1.3, 1], gap="large")
+
+    with col_val:
+        st.markdown("**1. Bộ kiểm chứng tự động (AI vs Data Warehouse SQL)**")
+        st.caption(
+            "Chạy kiểm thử trực tiếp Scope Guardrail, SQL Security Guardrail và đối chiếu kết quả NL2SQL với truy vấn gốc."
+        )
+        if st.button("Chạy Kiểm chứng AI (Run Validation Suite)", type="primary"):
+            with st.spinner("Đang chạy 6 kịch bản kiểm chứng..."):
+                df_val = run_validation_suite(api_key=effective_api_key)
+                st.session_state["ai_validation_df"] = df_val
+                out_csv = Path(__file__).resolve().parent / "validation_results.csv"
+                df_val.to_csv(out_csv, index=False, encoding="utf-8-sig")
+
+        saved_csv = Path(__file__).resolve().parent / "validation_results.csv"
+        display_val_df = st.session_state.get("ai_validation_df")
+        if display_val_df is None and saved_csv.exists():
+            display_val_df = pd.read_csv(saved_csv)
+
+        if display_val_df is not None:
+            st.dataframe(display_val_df, use_container_width=True, hide_index=True)
+            st.download_button(
+                label="Tải file kiểm chứng (.csv)",
+                data=display_val_df.to_csv(index=False).encode("utf-8-sig"),
+                file_name="ai_validation_results.csv",
+                mime="text/csv",
+            )
+        else:
+            st.info("Bấm nút 'Chạy Kiểm chứng AI' để sinh báo cáo kiểm chứng trực tiếp.")
+
+        dq_meta_csv = ROOT_DIR / "data" / "rejected" / "dq_metadata_rules.csv"
+        if dq_meta_csv.exists():
+            st.markdown("**2. Bảng Metadata Data Quality Rules (`dq_metadata_rules.csv`)**")
+            st.dataframe(pd.read_csv(dq_meta_csv), use_container_width=True, hide_index=True)
+
+    with col_doc:
+        guide_path = Path(__file__).resolve().parent / "AI_INTEGRATION_GUIDE.md"
+        if guide_path.exists():
+            with st.container(border=True):
+                st.markdown(guide_path.read_text(encoding="utf-8"))

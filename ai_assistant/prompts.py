@@ -2,7 +2,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from google import genai
 
@@ -26,7 +26,7 @@ GROUNDED_SYSTEM_INSTRUCTION = """Bạn là Chuyên gia Phân tích Business Inte
 
 QUY TẮC BẮT BUỘC (0% HALLUCINATION POLICY):
 1. Mọi nhận định, so sánh và kết luận BẮT BUỘC phải trích dẫn con số cụ thể từ phần [DỮ LIỆU THỰC TẾ TRÍCH XUẤT TỪ DATA WAREHOUSE] được cung cấp trong ngữ cảnh.
-2. Tuyệt đối KHÔNG tự bịa số liệu, KHÔNG suy diễn các yếu tố nằm ngoài dữ liệu đã truy vấn. Nếu dữ liệu không chứa thông tin người dùng hỏi, hãy trả lời rõ là dữ liệu hiện tại trong kho chưa ghi nhận thuộc tính đó.
+2. Tuyệt đối KHÔNG tự bịa số liệu, KHÔNG suy diễn các yếu tố nằm ngoài dữ liệu đã truy vấn. Nếu câu hỏi vượt ngoài phạm vi dữ liệu khách sạn (`dds`) và nhật ký ETL (`control`), phải từ chối lịch sự và nêu rõ phạm vi hỗ trợ.
 3. Trình bày bằng tiếng Việt chuyên nghiệp, ngắn gọn, cấu trúc Markdown rõ ràng (in đậm các chỉ số quan trọng như Tổng đơn, Tỷ lệ hủy %, Doanh thu thực thu $, Doanh thu thất thoát $, ADR $).
 4. Mỗi khuyến nghị quản trị đưa ra phải gắn liền với bằng chứng định lượng cụ thể (ví dụ: tỷ lệ hủy theo nhóm Lead Time, kênh Online TA/Groups, hoặc chính sách No Deposit).
 """
@@ -55,6 +55,39 @@ CẤU TRÚC SCHEMA KHO DỮ LIỆU POSTGRESQL (`dw_lab`):
 7. Bảng `control.etl_batch_log`: `run_id` (INT), `pipeline_name` (TEXT), `batch_file` (TEXT), `load_mode` ('FULL', 'INCREMENTAL', 'DBT'), `rows_extracted` (INT), `rows_valid` (INT), `rows_rejected` (INT), `status` ('SUCCESS', 'RETRY_SUCCESS', 'WARNING', 'FAILED'), `error_message` (TEXT), `started_at` (TIMESTAMP), `completed_at` (TIMESTAMP), `duration_seconds` (NUMERIC)
 """
 
+IN_SCOPE_KEYWORDS = (
+    "đặt phòng", "booking", "hủy", "cancel", "doanh thu", "revenue", "adr", "giá phòng",
+    "khách sạn", "hotel", "resort", "city", "quốc gia", "country", "khách hàng", "customer",
+    "kênh", "channel", "market_segment", "phân khúc", "online ta", "groups", "direct",
+    "cọc", "deposit", "lead_time", "lead time", "đặt trước", "phòng", "room", "nâng hạng",
+    "upgrade", "bữa ăn", "meal", "yêu cầu đặc biệt", "special request", "đêm", "nights",
+    "năm", "tháng", "quý", "2015", "2016", "2017", "etl", "pipeline", "batch", "mage",
+    "dbt", "log", "lỗi", "failed", "warning", "dds", "control", "kpi", "tóm tắt",
+    "giải thích", "nguyên nhân", "xu hướng", "đề xuất", "giải pháp", "top", "so sánh",
+)
+
+OUT_OF_SCOPE_KEYWORDS = (
+    "thời tiết", "chứng khoán", "cổ phiếu", "bitcoin", "crypto", "bóng đá", "xổ số",
+    "nấu ăn", "lương nhân viên", "salary", "employee", "tồn kho", "kho hàng",
+    "điểm thi", "bệnh nhân", "y tế", "phim", "movie",
+)
+
+OUT_OF_SCOPE_MESSAGE = (
+    "Câu hỏi nằm ngoài phạm vi dữ liệu được phép của hệ thống (Scope Guardrail). "
+    "AI BI Copilot chỉ hỗ trợ phân tích và truy vấn trên Kho dữ liệu Khách sạn (`dds`: đơn đặt phòng, "
+    "doanh thu, tỷ lệ hủy, kênh bán, chính sách đặt cọc, quốc gia, thời gian 2015–2017) "
+    "và Nhật ký vận hành ETL (`control.etl_batch_log`)."
+)
+
+
+def is_in_scope_question(question: str) -> bool:
+    q = (question or "").strip().lower()
+    if not q or len(q) < 3:
+        return False
+    if any(bad in q for bad in OUT_OF_SCOPE_KEYWORDS):
+        return False
+    return any(good in q for good in IN_SCOPE_KEYWORDS)
+
 
 def _load_api_key(explicit_api_key: Optional[str] = None) -> Optional[str]:
     if explicit_api_key and explicit_api_key.strip() and explicit_api_key.strip() != "your_gemini_api_key_here":
@@ -76,12 +109,12 @@ def _load_api_key(explicit_api_key: Optional[str] = None) -> Optional[str]:
     return None
 
 
-def _call_gemini(
+def _call_gemini_with_meta(
     prompt: str,
     system_instruction: str = GROUNDED_SYSTEM_INSTRUCTION,
     api_key: Optional[str] = None,
     temperature: float = 0.1,
-) -> str:
+) -> Tuple[str, str]:
     resolved_key = _load_api_key(api_key)
     if not resolved_key:
         raise RuntimeError("NO_API_KEY")
@@ -105,12 +138,27 @@ def _call_gemini(
                 timeout=15.0,
             )
             if interaction.output_text:
-                return interaction.output_text
+                return interaction.output_text, model_name
         except Exception as exc:
             last_exc = exc
             continue
 
     raise RuntimeError(f"Gemini API tạm thời quá tải (503/429): {last_exc}")
+
+
+def _call_gemini(
+    prompt: str,
+    system_instruction: str = GROUNDED_SYSTEM_INSTRUCTION,
+    api_key: Optional[str] = None,
+    temperature: float = 0.1,
+) -> str:
+    text, _ = _call_gemini_with_meta(
+        prompt=prompt,
+        system_instruction=system_instruction,
+        api_key=api_key,
+        temperature=temperature,
+    )
+    return text
 
 
 def _build_local_executive_summary(
@@ -214,9 +262,9 @@ def _build_local_diagnostic_explanation(
 {chr(10).join(upg_bullets)}
 
 ### 3. Khuyến nghị Hành động Quản trị (Actionable Recommendations)
-1. **Áp dụng đặt cọc lũy tiến theo ngưỡng Lead Time > 90 ngày**: Bắt buộc đặt cọc tối thiểu 20%–30% cho các đơn từ kênh `Online TA` và `Groups` có thời gian đặt trước thuộc nhóm `4. Very Long (91-180 days)` và `5. Extreme (>180 days)` để bảo vệ khoản doanh thu thất thoát gần **$9.93M** của hai nhóm này.
+1. **Áp dụng đặt cọc lũy tiến theo ngưỡng Lead Time > 90 ngày**: Bắt buộc đặt cọc tối thiểu 20%–30% cho các đơn từ kênh `Online TA` và `Groups` có thời gian đặt trước thuộc nhóm `4. Very Long (91-180 days)` và `5. Extreme (>180 days)`.
 2. **Chính sách Overbooking có kiểm soát và Xác nhận lại (Re-confirmation)**: Tự động gửi thông báo xác nhận giữ phòng ở mốc 30 ngày và 14 ngày trước ngày `arrival_date` đối với các đơn `No Deposit`.
-3. **Tối ưu giữ chân khách bằng Nâng hạng phòng linh hoạt**: Chủ động ưu tiên nâng hạng phòng (`is_room_upgraded = TRUE`) hoặc khuyến khích khách đăng ký yêu cầu đặc biệt cho các đơn có giá trị cao vào mùa cao điểm Tháng 7–8 để kéo giảm tỷ lệ hủy xuống dưới **15%**."""
+3. **Tối ưu giữ chân khách bằng Nâng hạng phòng linh hoạt**: Chủ động ưu tiên nâng hạng phòng (`is_room_upgraded = TRUE`) hoặc khuyến khích khách đăng ký yêu cầu đặc biệt cho các đơn có giá trị cao vào mùa cao điểm Tháng 7–8."""
 
 
 def generate_executive_summary(
@@ -299,7 +347,7 @@ WHERE h.hotel_name = 'Resort Hotel' AND d.year = 2017
 GROUP BY c.country_code
 ORDER BY actual_revenue DESC
 LIMIT 5"""
-    if "lead_time" in q or "đặt trước" in q:
+    if "lead_time" in q or "lead time" in q or "đặt trước" in q:
         return """SELECT
     f.lead_time_group,
     COUNT(*) AS total_bookings,
@@ -322,6 +370,32 @@ FROM dds.fact_bookings f
 INNER JOIN dds.dim_channel ch ON f.channel_key = ch.channel_key
 GROUP BY ch.market_segment
 ORDER BY cancellation_rate_pct DESC"""
+    if "cọc" in q or "deposit" in q:
+        return """SELECT
+    rp.deposit_type,
+    COUNT(*) AS total_bookings,
+    SUM(CASE WHEN f.is_canceled = 1 THEN 1 ELSE 0 END) AS canceled_bookings,
+    ROUND(100.0 * AVG(f.is_canceled), 2) AS cancellation_rate_pct,
+    SUM(f.actual_revenue) AS actual_revenue,
+    SUM(f.revenue_loss) AS revenue_loss
+FROM dds.fact_bookings f
+INNER JOIN dds.dim_room_policy rp ON f.policy_key = rp.policy_key
+GROUP BY rp.deposit_type
+ORDER BY total_bookings DESC"""
+    if "etl" in q or "log" in q or "batch" in q or "pipeline" in q:
+        return """SELECT
+    run_id,
+    pipeline_name,
+    batch_file,
+    load_mode,
+    rows_extracted,
+    rows_valid,
+    rows_rejected,
+    status,
+    duration_seconds
+FROM control.etl_batch_log
+ORDER BY run_id DESC
+LIMIT 15"""
     return """SELECT
     h.hotel_name,
     d.year,
@@ -341,25 +415,50 @@ def answer_natural_language_query(
     question: str,
     api_key: Optional[str] = None,
 ) -> Dict[str, Any]:
+    if not is_in_scope_question(question):
+        return {
+            "sql": "",
+            "dataframe": None,
+            "explanation": OUT_OF_SCOPE_MESSAGE,
+            "source": "out_of_scope",
+            "model": "scope-guardrail",
+            "in_scope": False,
+        }
+
     sql_gen_system = f"""Bạn là chuyên gia PostgreSQL cho hệ thống Data Warehouse Khách sạn.
 Nhiệm vụ của bạn là chuyển câu hỏi tiếng Việt của người dùng thành DUY NHẤT 1 câu lệnh SQL SELECT hợp lệ trên PostgreSQL.
 {DW_SCHEMA_REFERENCE}
 QUY TẮC SINH SQL:
+- Nếu câu hỏi nằm ngoài các bảng trong schema `dds` và `control`, trả về đúng chuỗi: OUT_OF_SCOPE
 - Chỉ trả về câu lệnh SQL thuần túy (không bọc trong giải thích dài dòng), chỉ sử dụng các bảng thuộc schema `dds` hoặc `control`.
 - Luôn đặt bí danh cột rõ ràng và giới hạn `LIMIT 50` nếu truy vấn danh sách chi tiết.
 - Khi tính tỷ lệ phần trăm, nhân `100.0` và dùng `ROUND(..., 2)`.
 """
+    source = "gemini"
+    model_used = DEFAULT_GEMINI_MODEL
+
     try:
-        raw_sql_output = _call_gemini(
+        raw_sql_output, model_used = _call_gemini_with_meta(
             prompt=f"Sinh câu lệnh PostgreSQL SELECT trả lời câu hỏi sau: {question}",
             system_instruction=sql_gen_system,
             api_key=api_key,
             temperature=0.0,
         )
+        if "OUT_OF_SCOPE" in raw_sql_output.upper():
+            return {
+                "sql": "",
+                "dataframe": None,
+                "explanation": OUT_OF_SCOPE_MESSAGE,
+                "source": "out_of_scope",
+                "model": model_used,
+                "in_scope": False,
+            }
         cleaned_sql = re.sub(r"^```(?:sql)?\s*", "", raw_sql_output.strip(), flags=re.IGNORECASE)
         cleaned_sql = re.sub(r"\s*```$", "", cleaned_sql.strip())
         df = execute_safe_readonly_sql(cleaned_sql)
     except Exception:
+        source = "sql_fallback"
+        model_used = "local-sql-template"
         cleaned_sql = _fallback_sql_for_question(question)
         df = execute_safe_readonly_sql(cleaned_sql)
 
@@ -376,13 +475,16 @@ Bảng kết quả thực tế truy vấn được từ PostgreSQL ({len(df)} d�
 Hãy trả lời câu hỏi của người dùng bằng tiếng Việt ngắn gọn, rõ ràng, trích dẫn chính xác các con số từ bảng kết quả trên và giải thích ý nghĩa kinh doanh của kết quả đó."""
 
     try:
-        explanation = _call_gemini(
+        explanation, explain_model = _call_gemini_with_meta(
             prompt=explain_prompt,
             system_instruction=GROUNDED_SYSTEM_INSTRUCTION,
             api_key=api_key,
             temperature=0.1,
         )
+        model_used = explain_model
     except Exception:
+        if source == "gemini":
+            source = "sql_fallback"
         rows_preview = []
         for idx, row in enumerate(df.head(5).to_dict(orient="records"), start=1):
             kv = ", ".join(f"**{k}**: `{v}`" for k, v in row.items())
@@ -396,7 +498,108 @@ Hãy trả lời câu hỏi của người dùng bằng tiếng Việt ngắn g�
         "sql": cleaned_sql,
         "dataframe": df,
         "explanation": explanation,
+        "source": source,
+        "model": model_used,
+        "in_scope": True,
     }
+
+
+def chat_with_hotel_copilot(
+    user_message: str,
+    chat_history: Optional[List[Dict[str, Any]]] = None,
+    year: Optional[int] = None,
+    hotel_name: Optional[str] = None,
+    market_segment: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Hàm xử lý hội thoại đa lượt cho AI Chat Box:
+      - Kiểm tra Scope Guardrail trước khi xử lý.
+      - Tự động kích hoạt NL2SQL khi người dùng hỏi số liệu cụ thể / bảng / xếp hạng.
+      - Sử dụng Grounded Context (`dds` & `control`) + lịch sử trò chuyện cho câu hỏi phân tích/chiến lược.
+    """
+    if not is_in_scope_question(user_message):
+        return {
+            "reply": OUT_OF_SCOPE_MESSAGE,
+            "sql": "",
+            "dataframe": None,
+            "source": "out_of_scope",
+            "model": "scope-guardrail",
+            "in_scope": False,
+        }
+
+    q_lower = user_message.lower()
+    needs_sql = any(
+        kw in q_lower
+        for kw in (
+            "top", "bao nhiêu", "liệt kê", "so sánh", "quốc gia", "country",
+            "từng năm", "từng tháng", "nhóm lead", "phân khúc", "kênh nào",
+            "loại cọc", "etl", "run_id", "batch", "truy vấn", "bảng",
+        )
+    )
+
+    if needs_sql:
+        nl_res = answer_natural_language_query(question=user_message, api_key=api_key)
+        return {
+            "reply": nl_res["explanation"],
+            "sql": nl_res["sql"],
+            "dataframe": nl_res["dataframe"],
+            "source": nl_res["source"],
+            "model": nl_res["model"],
+            "in_scope": nl_res["in_scope"],
+        }
+
+    grounded_context = build_grounded_context_markdown(
+        year=year,
+        hotel_name=hotel_name,
+        market_segment=market_segment,
+    )
+    history_lines = []
+    for msg in (chat_history or [])[-6:]:
+        role = "Người dùng" if msg.get("role") == "user" else "AI Copilot"
+        history_lines.append(f"- {role}: {str(msg.get('content', ''))[:400]}")
+    history_block = "\n".join(history_lines) if history_lines else "(Lượt hỏi đầu tiên)"
+
+    chat_prompt = f"""Ngữ cảnh hội thoại gần đây:
+{history_block}
+
+{grounded_context}
+
+---
+Câu hỏi hiện tại của người dùng: "{user_message}"
+
+Hãy trả lời trực diện, ngắn gọn, trích dẫn chính xác con số từ dữ liệu Data Warehouse ở trên và đưa ra phân tích/giải pháp thực tế."""
+
+    try:
+        reply_text, model_used = _call_gemini_with_meta(
+            prompt=chat_prompt,
+            system_instruction=GROUNDED_SYSTEM_INSTRUCTION,
+            api_key=api_key,
+            temperature=0.1,
+        )
+        return {
+            "reply": reply_text,
+            "sql": "",
+            "dataframe": None,
+            "source": "gemini",
+            "model": model_used,
+            "in_scope": True,
+        }
+    except Exception:
+        if any(kw in q_lower for kw in ("nguyên nhân", "hủy", "rủi ro", "đề xuất", "giải pháp")):
+            fallback_text = _build_local_diagnostic_explanation(
+                user_message, year, hotel_name, market_segment
+            )
+        else:
+            fallback_text = _build_local_executive_summary(year, hotel_name, market_segment)
+        return {
+            "reply": fallback_text,
+            "sql": "",
+            "dataframe": None,
+            "source": "sql_fallback",
+            "model": "local-sql-grounded",
+            "in_scope": True,
+        }
 
 
 def inspect_etl_health(api_key: Optional[str] = None) -> str:
@@ -436,4 +639,4 @@ Hãy phân tích ngắn gọn sức khỏe hệ thống ETL (Mage.ai -> PostgreS
 
 ### 3. Hướng dẫn Khắc phục cho Kỹ sư DataOps
 1. **Đối với lỗi `FAILED` do sai cấu trúc Schema (`batch_05_bad_schema.csv` thiếu cột `adr`)**: Kiểm tra file nguồn CSV đảm bảo đủ 32 cột theo chuẩn schema, sau đó kích hoạt trigger `manual_rerun_with_params` trên Mage.ai để nạp lại (hệ thống sẽ ghi nhận trạng thái `RETRY_SUCCESS`).
-2. **Đối với cảnh báo `WARNING` do lỗi giá trị bản ghi (`batch_02`, `batch_04`)**: Mở file lưu vết tại thư mục `data/rejected/<batch>_rejected.csv`, rà soát cột `reject_reason` (như `adr < 0`, `lead_time < 0` hoặc `is_canceled` ngoài `{0, 1}`) để hiệu chỉnh dữ liệu nguồn."""
+2. **Đối với cảnh báo `WARNING` do lỗi giá trị bản ghi (`batch_02`, `batch_04`)**: Mở file lưu vết tại thư mục `data/rejected/<batch>_rejected.csv`, rà soát cột `reject_reason` (như `adr < 0`, `lead_time < 0` hoặc `is_canceled` ngoài `{{0, 1}}`) để hiệu chỉnh dữ liệu nguồn."""
