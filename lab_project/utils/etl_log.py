@@ -74,18 +74,22 @@ def loaded_batches() -> Set[str]:
     """
     Các batch đã hoàn tất end-to-end (Last Successful checkpoint - LS):
     Một batch chỉ được tính là đã nạp xong khi CẢ ingestion vào stage (`hotel_ingestion_pipeline`)
-    VÀ bước build kho dữ liệu (`hotel_dbt_build`) gần nhất đều thành công.
+    VÀ bước build kho dữ liệu (`hotel_dbt_build`) gần nhất đều thành công, và lần dbt build đó phải
+    được ghi SAU lần ingestion gần nhất (d.run_id > i.run_id). Điều kiện thứ tự này chặn trường hợp
+    chạy lại một batch đã hoàn tất: ingestion mới thành công nhưng dbt bị ngắt đột ngột (timeout, kill
+    container) trước khi kịp ghi log => nếu chỉ so khớp theo tên file thì kết quả dbt SUCCESS của lần
+    chạy CŨ sẽ bị tính nhầm cho dữ liệu stage MỚI.
     Nếu bị lỗi giữa chừng ở block dbt, batch không bị đánh dấu hoàn tất và sẽ được chạy lại.
     """
     sql = f"""
         WITH latest_ing AS (
-            SELECT DISTINCT ON (batch_file) batch_file, status
+            SELECT DISTINCT ON (batch_file) batch_file, status, run_id
             FROM {LOG_TABLE}
             WHERE pipeline_name = 'hotel_ingestion_pipeline'
             ORDER BY batch_file, run_id DESC
         ),
         latest_dbt AS (
-            SELECT DISTINCT ON (batch_file) batch_file, status
+            SELECT DISTINCT ON (batch_file) batch_file, status, run_id
             FROM {LOG_TABLE}
             WHERE pipeline_name = 'hotel_dbt_build'
             ORDER BY batch_file, run_id DESC
@@ -94,7 +98,8 @@ def loaded_batches() -> Set[str]:
         FROM latest_ing i
         INNER JOIN latest_dbt d ON i.batch_file = d.batch_file
         WHERE i.status IN %s
-          AND d.status IN %s;
+          AND d.status IN %s
+          AND d.run_id > i.run_id;
     """
     try:
         conn = get_connection()

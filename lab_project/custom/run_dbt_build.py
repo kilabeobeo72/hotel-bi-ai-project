@@ -32,6 +32,20 @@ def _run_dbt(*args: str) -> subprocess.CompletedProcess:
     return proc
 
 
+def _run_dbt_logged(batch_file: str, started, *args: str) -> subprocess.CompletedProcess:
+    """
+    Chạy dbt; nếu tiến trình không chạy được hoặc bị timeout (ngoại lệ chứ không phải exit code != 0)
+    thì ghi FAILED vào control.etl_batch_log rồi mới raise, để checkpoint LS không bao giờ thiếu dấu vết
+    của lần dbt lỗi (loaded_batches() cũng đã chặn thêm bằng điều kiện d.run_id > i.run_id).
+    """
+    try:
+        return _run_dbt(*args)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        message = f'dbt {args[0]} bị ngắt: {type(exc).__name__}: {str(exc)[:300]}'
+        write_log(batch_file, 'DBT', 0, 0, 0, 'FAILED', message, started, pipeline_name='hotel_dbt_build')
+        raise RuntimeError(message) from exc
+
+
 def _read_results() -> list:
     results_file = os.path.join(get_repo_path(), 'dbt', 'hotel_dw', 'target', 'run_results.json')
     with open(results_file, encoding='utf-8') as f:
@@ -65,7 +79,7 @@ def run_dbt_build(summary: dict, **kwargs) -> dict:
     started = utcnow()
 
     # 1. dbt run: dựng staging view + 5 dim + fact_bookings
-    run_proc = _run_dbt('run')
+    run_proc = _run_dbt_logged(batch_file, started, 'run')
     try:
         models_total, models_ok, models_bad = _count(_read_results(), 'model.', ('success',))
     except FileNotFoundError:
@@ -78,7 +92,7 @@ def run_dbt_build(summary: dict, **kwargs) -> dict:
         raise RuntimeError(message)
 
     # 2. dbt test: 43 test chất lượng dữ liệu trên dds
-    test_proc = _run_dbt('test')
+    test_proc = _run_dbt_logged(batch_file, started, 'test')
     try:
         tests_total, tests_ok, tests_bad = _count(_read_results(), 'test.', ('pass',))
     except FileNotFoundError:
