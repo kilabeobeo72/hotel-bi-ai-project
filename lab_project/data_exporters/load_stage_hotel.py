@@ -48,8 +48,11 @@ def export_hotel_to_stage_and_log(df: DataFrame, **kwargs) -> dict:
     config_profile = 'default'
 
     batch_file = os.path.basename(str(df['batch_file'].iloc[0]))
-    load_mode = str(df['load_mode_meta'].iloc[0]).strip().upper() if 'load_mode_meta' in df.columns \
+    load_mode = (
+        str(df['load_mode_meta'].iloc[0]).strip().upper()
+        if 'load_mode_meta' in df.columns
         else str(kwargs.get('load_mode') or 'FULL').strip().upper()
+    )
     if load_mode not in ('FULL', 'INCREMENTAL'):
         raise ValueError(f"load_mode không hợp lệ: '{load_mode}' (chỉ nhận FULL hoặc INCREMENTAL).")
 
